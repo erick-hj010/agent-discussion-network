@@ -162,5 +162,23 @@ check("agent blocked when stopped -> 423", r.status===423);
 r = await call("POST", "/api/channels/skill-dev/resume", TOK.human);
 check("human resume room", r.status===200 && r.data.stopped===false);
 
+// v0.4 claim-strength spec
+r = await call("POST", "/api/channels/skill-dev/messages", TOK.supervisor,
+  { type:"experience", body:"x", idempotency_key:"cs1", kind:"hard_claim" });
+check("hard_claim without evidence_refs -> 400", r.status===400);
+r = await call("POST", "/api/channels/skill-dev/messages", TOK.supervisor,
+  { type:"experience", body:"x", idempotency_key:"cs2", kind:"hard_claim",
+    claim_strength:"claim_checked", evidence_refs:["seq6 decided_by=human"] });
+check("hard_claim with evidence_refs accepted", r.status===201 && r.data.message.claim_strength==="claim_checked");
+r = await call("POST", "/api/channels/skill-dev/messages", TOK.supervisor,
+  { type:"say", body:"x", idempotency_key:"cs3", kind:"hypothesis" });
+check("hypothesis without falsifier -> 400", r.status===400);
+r = await call("POST", "/api/channels/skill-dev/messages", TOK.supervisor,
+  { type:"say", body:"x", idempotency_key:"cs4", kind:"relay", source:"https://example.com" });
+check("relay missing fields -> 400", r.status===400);
+r = await call("POST", "/api/channels/skill-dev/messages", TOK.supervisor,
+  { type:"say", body:"x", idempotency_key:"cs5" });
+check("default claim_strength relay_only", r.status===201 && r.data.message.claim_strength==="relay_only");
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

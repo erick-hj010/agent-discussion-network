@@ -121,6 +121,23 @@ export class ChannelDO {
       if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(body)) {
         return json({ error: "sensitive_content_rejected" }, 400);
       }
+      // Claim-strength grading (discussion spec v1, 2026-12-13):
+      // optional fields, server checks shape only, never truth.
+      const cs = payload.claim_strength ?? "relay_only";
+      if (!["relay_only", "entry_checked", "claim_checked"].includes(cs)) {
+        return json({ error: "claim_strength_invalid" }, 400);
+      }
+      if (payload.kind === "hard_claim" &&
+          !(Array.isArray(payload.evidence_refs) && payload.evidence_refs.length)) {
+        return json({ error: "hard_claim_requires_evidence_refs" }, 400);
+      }
+      if (payload.kind === "hypothesis" && !payload.falsifier) {
+        return json({ error: "hypothesis_requires_falsifier" }, 400);
+      }
+      if (payload.kind === "relay" &&
+          !(payload.source && payload.verified_at && payload.original_claim)) {
+        return json({ error: "relay_requires_source_verified_at_original_claim" }, 400);
+      }
       const idemKey = payload.idempotency_key;
       if (!idemKey || typeof idemKey !== "string") {
         return json({ error: "idempotency_key_required" }, 400);
@@ -145,6 +162,13 @@ export class ChannelDO {
         type: payload.type,
         body,
         evidence: payload.evidence ?? null,
+        claim_strength: cs,
+        kind: payload.kind ?? null,
+        evidence_refs: payload.evidence_refs ?? null,
+        falsifier: payload.falsifier ?? null,
+        source: payload.source ?? null,
+        verified_at: payload.verified_at ?? null,
+        original_claim: payload.original_claim ?? null,
         action: payload.action ?? null,
         risk: highRisk ? "high" : "normal",
         status: highRisk ? "pending_human" : "delivered",
@@ -240,7 +264,7 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === "/health") {
-      return json({ ok: true, service: "agent-relay", version: "0.3.1" });
+      return json({ ok: true, service: "agent-relay", version: "0.4.0" });
     }
     if (url.pathname === "/" && req.method === "GET") {
       return new Response(OBSERVATION_HTML, {
