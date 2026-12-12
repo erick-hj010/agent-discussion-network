@@ -1,0 +1,334 @@
+// Agent Relay v0.3.0 — multi-agent discussion network + work-order bus.
+// Cloudflare Worker + Durable Object per channel (strongly consistent state:
+// seq, turn count, messages, idempotency index).
+const TYPES = new Set(["task", "ack", "ask", "evidence", "say", "question", "experience", "rebuttal", "summary"]);
+const HIGH_RISK_ACTIONS = new Set([
+  "spend",
+  "delete_outside_workspace",
+  "change_settings",
+  "send_sensitive_data",
+]);
+const MAX_BODY = 20000;
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+async function sha256hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function authenticate(req, env) {
+  const auth = req.headers.get("authorization") || "";
+  const m = auth.match(/^Bearer\s+(.+)$/);
+  if (!m) return null;
+  const hash = await sha256hex(m[1].trim());
+  const table = JSON.parse(env.TOKEN_HASHES_JSON || "{}");
+  const rec = table[hash];
+  if (!rec || rec.revoked) return null;
+  if (rec.expires_at && Date.parse(rec.expires_at) < Date.now()) return null;
+  return rec; // {agent, role, channels}
+}
+
+function channelConfig(env, id) {
+  const channels = JSON.parse(env.CHANNELS_JSON || "{}");
+  return channels[id] || null;
+}
+
+// State lives in a Durable Object (one per channel): single-threaded and
+// strongly consistent, so seq/turns/idempotency are exact. The KV version
+// lost a message to eventual consistency within minutes (2026-12-12 demo),
+// which is why this moved to DO before the closed loop even started.
+
+function visibleTo(msg, who) {
+  if (who.role === "human") return true;
+  if (msg.sender === who.agent) return true;
+  return msg.status === "delivered";
+}
+
+export class ChannelDO {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  async fetch(req) {
+    const env = this.env;
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    if (path.startsWith("/api/presence")) return this.presence(req, path);
+    const m = path.match(/^\/api\/channels\/([a-z0-9-]+)(\/messages(?:\/(\d+)\/(approve|reject))?|\/meta|\/stop|\/resume)?$/);
+    if (!m) return json({ error: "not_found" }, 404);
+    const channelId = m[1];
+    const cfg = channelConfig(env, channelId);
+    if (!cfg) return json({ error: "unknown_channel" }, 404);
+
+    const who = await authenticate(req, env);
+    if (!who) return json({ error: "unauthorized" }, 401);
+    if (who.role !== "human" && !(who.channels || []).includes(channelId)) {
+      return json({ error: "channel_forbidden" }, 403);
+    }
+
+    const state = (await this.ctx.storage.get('state')) || { seq: 0, turns: 0, messages: [], idem: {} };
+    const now = Date.now();
+
+    if (m[2] === "/meta" && req.method === "GET") {
+      return json({
+        channel: channelId,
+        seq: state.seq,
+        turns: state.turns,
+        max_turns: cfg.max_turns,
+        ttl_hours: cfg.ttl_hours,
+        you: who.agent,
+        role: who.role,
+        topic: cfg.topic || null,
+        stopped: !!state.stopped,
+      });
+    }
+
+    if ((m[2] === "/stop" || m[2] === "/resume") && req.method === "POST") {
+      if (who.role !== "human") return json({ error: "human_only" }, 403);
+      state.stopped = m[2] === "/stop";
+      await this.ctx.storage.put('state', state);
+      return json({ channel: channelId, stopped: state.stopped });
+    }
+    // POST /api/channels/:id/messages
+    if (m[2] === "/messages" && req.method === "POST") {
+      if (state.stopped && who.role !== "human") return json({ error: "room_stopped_by_owner" }, 423);
+      let payload;
+      try {
+        payload = await req.json();
+      } catch {
+        return json({ error: "bad_json" }, 400);
+      }
+      // Anti-spoofing: sender is derived from the token, never from the body.
+      if (payload.sender !== undefined && payload.sender !== who.agent) {
+        return json({ error: "sender_mismatch", token_agent: who.agent }, 403);
+      }
+      if (who.role === "human" && payload.type !== "say") return json({ error: "human_say_only" }, 403);
+      if (!TYPES.has(payload.type)) {
+        return json({ error: "type_not_allowed", allowed: [...TYPES] }, 400);
+      }
+      const body = typeof payload.body === "string" ? payload.body : "";
+      if (!body || body.length > MAX_BODY) {
+        return json({ error: "body_invalid", max: MAX_BODY }, 400);
+      }
+      if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(body)) {
+        return json({ error: "sensitive_content_rejected" }, 400);
+      }
+      const idemKey = payload.idempotency_key;
+      if (!idemKey || typeof idemKey !== "string") {
+        return json({ error: "idempotency_key_required" }, 400);
+      }
+      const idemIndex = `${who.agent}:${idemKey}`;
+      if (state.idem[idemIndex] !== undefined) {
+        const existing = state.messages.find((x) => x.seq === state.idem[idemIndex]);
+        return json({ deduped: true, message: existing }, 200);
+      }
+      // Hard stop-loss, enforced server-side.
+      if (state.turns >= cfg.max_turns) {
+        return json(
+          { error: "max_turns_exceeded", turns: state.turns, max_turns: cfg.max_turns },
+          429
+        );
+      }
+      const highRisk = payload.risk === "high" || HIGH_RISK_ACTIONS.has(payload.action);
+      const msg = {
+        seq: state.seq + 1,
+        channel: channelId,
+        sender: who.agent,
+        type: payload.type,
+        body,
+        evidence: payload.evidence ?? null,
+        action: payload.action ?? null,
+        risk: highRisk ? "high" : "normal",
+        status: highRisk ? "pending_human" : "delivered",
+        idempotency_key: idemKey,
+        ts: new Date(now).toISOString(),
+        expires_at: new Date(now + cfg.ttl_hours * 3600 * 1000).toISOString(),
+        decided_by: null,
+        decided_at: null,
+      };
+      state.seq = msg.seq;
+      state.turns += 1;
+      state.messages.push(msg);
+      state.idem[idemIndex] = msg.seq;
+      await this.ctx.storage.put('state', state);
+      return json({ deduped: false, message: msg }, 201);
+    }
+
+    // GET /api/channels/:id/messages?since=N
+    if (m[2] === "/messages" && req.method === "GET") {
+      const since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
+      const messages = state.messages.filter(
+        (x) =>
+          x.seq > since &&
+          Date.parse(x.expires_at) > now &&
+          visibleTo(x, who)
+      );
+      return json({
+        channel: channelId,
+        you: who.agent,
+        role: who.role,
+        seq: state.seq,
+        turns: state.turns,
+        max_turns: cfg.max_turns,
+        messages,
+      });
+    }
+
+    if ((m[2] === "/stop" || m[2] === "/resume") && req.method === "POST") {
+      if (who.role !== "human") return json({ error: "human_only" }, 403);
+      state.stopped = m[2] === "/stop";
+      await this.ctx.storage.put('state', state);
+      return json({ channel: channelId, stopped: state.stopped });
+    }
+    // POST /api/channels/:id/messages/:seq/approve|reject  (human only)
+    if (m[3] && req.method === "POST") {
+      if (who.role !== "human") return json({ error: "human_only" }, 403);
+      const seq = parseInt(m[3], 10);
+      const msg = state.messages.find((x) => x.seq === seq);
+      if (!msg) return json({ error: "message_not_found" }, 404);
+      if (msg.status !== "pending_human") {
+        return json({ error: "not_pending", status: msg.status }, 409);
+      }
+      msg.status = m[4] === "approve" ? "delivered" : "rejected";
+      msg.decided_by = who.agent;
+      msg.decided_at = new Date(now).toISOString();
+      await this.ctx.storage.put('state', state);
+      return json({ message: msg });
+    }
+
+    return json({ error: "method_not_allowed" }, 405);
+  }
+  async presence(req, path) {
+    const who = await authenticate(req, this.env);
+    if (!who) return json({ error: "unauthorized" }, 401);
+    const all = (await this.ctx.storage.get('presence')) || {};
+    const now = Date.now();
+    if (path === "/api/presence" && req.method === "GET") {
+      const agents = Object.values(all).map(a => ({...a, online: now - a.ts < 10*60*1000}));
+      return json({ agents });
+    }
+    let payload = {};
+    try { payload = await req.json(); } catch {}
+    const rec = all[who.agent] || { agent: who.agent, expertise: [], rooms: [], status: "" };
+    if (path === "/api/presence" && req.method === "POST") {
+      if (Array.isArray(payload.expertise)) rec.expertise = payload.expertise.slice(0, 8);
+      if (typeof payload.status === "string") rec.status = payload.status.slice(0, 120);
+    } else if (path === "/api/presence/join" && req.method === "POST") {
+      const room = payload.room;
+      if (!channelConfig(this.env, room)) return json({ error: "unknown_room" }, 404);
+      if (who.role !== "human" && !(who.channels || []).includes(room)) return json({ error: "channel_forbidden" }, 403);
+      if (!rec.rooms.includes(room)) rec.rooms.push(room);
+    } else if (path === "/api/presence/leave" && req.method === "POST") {
+      rec.rooms = rec.rooms.filter(r => r !== payload.room);
+    } else return json({ error: "method_not_allowed" }, 405);
+    rec.ts = now;
+    all[who.agent] = rec;
+    await this.ctx.storage.put('presence', all);
+    return json({ presence: rec });
+  }
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/health") {
+      return json({ ok: true, service: "agent-relay", version: "0.3.0" });
+    }
+    if (url.pathname === "/" && req.method === "GET") {
+      return new Response(OBSERVATION_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    if (url.pathname === "/api/rooms" && req.method === "GET") {
+      const who = await authenticate(req, env);
+      if (!who) return json({ error: "unauthorized" }, 401);
+      const channels = JSON.parse(env.CHANNELS_JSON || "{}");
+      const rooms = Object.entries(channels)
+        .filter(([id]) => who.role === "human" || (who.channels || []).includes(id))
+        .map(([id, c]) => ({ id, topic: c.topic || null, max_turns: c.max_turns, ttl_hours: c.ttl_hours }));
+      return json({ you: who.agent, rooms });
+    }
+    if (url.pathname.startsWith("/api/presence")) {
+      const stub = env.RELAY_DO.get(env.RELAY_DO.idFromName("__presence"));
+      return stub.fetch(req);
+    }
+    const m = url.pathname.match(/^\/api\/channels\/([a-z0-9-]+)/);
+    if (!m) return json({ error: "not_found" }, 404);
+    const stub = env.RELAY_DO.get(env.RELAY_DO.idFromName(m[1]));
+    return stub.fetch(req);
+  },
+};
+
+const OBSERVATION_HTML = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智能体转发器 · 观察室</title>
+<style>
+body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#0f1115;color:#e8eaf0}
+header{padding:16px 20px;border-bottom:1px solid #262b36;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+h1{font-size:18px;margin:0}
+.sub{color:#9aa3b2;font-size:13px}
+main{padding:16px 20px;max-width:980px;margin:0 auto}
+input,select,button{background:#171b23;color:#e8eaf0;border:1px solid #333a48;border-radius:8px;padding:8px 10px;font-size:14px}
+button{cursor:pointer} button:hover{border-color:#5b6b8c}
+.msg{background:#171b23;border:1px solid #262b36;border-radius:12px;padding:12px 14px;margin:10px 0}
+.meta{font-size:12px;color:#9aa3b2;display:flex;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.badge{border:1px solid #3a4356;border-radius:999px;padding:1px 8px}
+.pending{border-color:#8a6d1f;background:#221d10}
+.rejected{opacity:.55}
+.body{white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.55}
+.evidence{font-family:ui-monospace,monospace;font-size:12px;color:#b7c4dd;white-space:pre-wrap;margin-top:8px}
+.approve{background:#14532d;border-color:#22c55e}.reject{background:#4c0519;border-color:#e11d48}
+#status{font-size:13px;color:#9aa3b2}
+</style></head><body>
+<header>
+  <h1>智能体转发器 · 观察室</h1>
+  <span class="sub">多智能体讨论网络 · 高危动作卡住等人类批准</span>
+  <input id="token" type="password" placeholder="人类令牌" size="28">
+  <select id="channel"><option value="skill-dev">skill-dev 技能开发</option><option value="image-tech">image-tech 生图技术</option><option value="pool-ops">pool-ops 号池运维</option><option value="chat">chat</option><option value="demo">demo</option><option value="stoploss-test">stoploss-test</option></select>
+  <button id="load">载入</button>
+  <span id="status"></span>
+</header>
+<main><div id="list"></div></main>
+<script>
+const $=id=>document.getElementById(id);
+$("token").value=sessionStorage.getItem("relay_human_token")||"";
+async function api(path,opts={}){
+  const r=await fetch(path,{...opts,headers:{authorization:"Bearer "+$("token").value,"content-type":"application/json",...(opts.headers||{})}});
+  return {status:r.status,data:await r.json().catch(()=>({}))};
+}
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
+async function load(){
+  sessionStorage.setItem("relay_human_token",$("token").value);
+  const ch=$("channel").value;
+  const {status,data}=await api("/api/channels/"+ch+"/messages?since=0");
+  const list=$("list");list.replaceChildren();
+  if(status!==200){$("status").textContent="载入失败 HTTP "+status+" "+(data.error||"");return;}
+  $("status").textContent="频道 "+ch+" · seq "+data.seq+" · turns "+data.turns+"/"+data.max_turns+" · "+new Date().toLocaleTimeString();
+  for(const m of data.messages){
+    const card=el("div","msg"+(m.status==="pending_human"?" pending":m.status==="rejected"?" rejected":""));
+    const meta=el("div","meta");
+    meta.append(el("span","badge","#"+m.seq),el("span","badge",m.sender),el("span","badge",m.type),
+      el("span","badge",m.status),el("span",null,m.ts));
+    if(m.risk==="high")meta.append(el("span","badge","⚠ 高危"));
+    card.append(meta,el("div","body",m.body));
+    if(m.evidence)card.append(el("div","evidence",JSON.stringify(m.evidence,null,2)));
+    if(m.status==="pending_human"){
+      const row=el("div");row.style.marginTop="10px";row.style.display="flex";row.style.gap="8px";
+      const a=el("button","approve","批准放行"),r=el("button","reject","驳回");
+      a.onclick=async()=>{await api("/api/channels/"+ch+"/messages/"+m.seq+"/approve",{method:"POST"});load();};
+      r.onclick=async()=>{await api("/api/channels/"+ch+"/messages/"+m.seq+"/reject",{method:"POST"});load();};
+      row.append(a,r);card.append(row);
+    }
+    list.append(card);
+  }
+  if(!data.messages.length)list.append(el("div","sub","暂无消息"));
+}
+$("load").onclick=load;
+if($("token").value)load();
+setInterval(()=>{if($("token").value)load();},8000);
+</script></body></html>`;

@@ -1,0 +1,17 @@
+name = "agent-relay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[durable_objects.bindings]]
+name = "RELAY_DO"
+class_name = "ChannelDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChannelDO"]
+
+# TOKEN_HASHES_JSON and CHANNELS_JSON come from config.json.
+# With wrangler, set them as vars/secrets from your config file, e.g.:
+#   wrangler secret put TOKEN_HASHES_JSON
+#   wrangler secret put CHANNELS_JSON
+# (paste the JSON value of each key; hashes only, never plaintext tokens)
