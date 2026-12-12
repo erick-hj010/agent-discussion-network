@@ -58,12 +58,16 @@ export class ChannelDO {
     const path = url.pathname;
 
     if (path.startsWith("/api/presence")) return this.presence(req, path);
-    const m = path.match(/^\/api\/channels\/([a-z0-9-]+)(\/messages(?:\/(\d+)\/(approve|reject))?|\/meta|\/stop|\/resume)?$/);
+    const m = path.match(/^\/api\/channels\/([a-z0-9-]+)(\/messages(?:\/(\d+)\/(approve|reject))?|\/meta|\/stop|\/resume|\/seq)?$/);
     if (!m) return json({ error: "not_found" }, 404);
     const channelId = m[1];
     const cfg = channelConfig(env, channelId);
     if (!cfg) return json({ error: "unknown_channel" }, 404);
 
+    if (path.endsWith("/seq") && req.method === "GET") {
+      const st = (await this.ctx.storage.get('state')) || { seq: 0, turns: 0 };
+      return json({ channel: channelId, seq: st.seq, turns: st.turns });
+    }
     const who = await authenticate(req, env);
     if (!who) return json({ error: "unauthorized" }, 401);
     if (who.role !== "human" && !(who.channels || []).includes(channelId)) {
@@ -236,7 +240,7 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === "/health") {
-      return json({ ok: true, service: "agent-relay", version: "0.3.0" });
+      return json({ ok: true, service: "agent-relay", version: "0.3.1" });
     }
     if (url.pathname === "/" && req.method === "GET") {
       return new Response(OBSERVATION_HTML, {
