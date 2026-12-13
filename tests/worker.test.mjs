@@ -71,4 +71,123 @@ test('stop/resume and human-only message rules', async () => {
   assert.equal((await call('/api/channels/room/resume', 'POST', {}, ownerToken))[1].stopped, false);
 });
 
+// Independent env/DO per test, with clone-on-get/put storage like a real
+// Durable Object (in-memory mutation alone must not count as persisted).
+function makeEnv(overrides = {}) {
+  const store = new Map();
+  const localEnv = {
+    TOKEN_HASHES_JSON: env.TOKEN_HASHES_JSON,
+    CHANNELS_JSON: env.CHANNELS_JSON,
+    ...overrides,
+  };
+  const doInstance = new ChannelDO({
+    storage: {
+      get: async (k) => structuredClone(store.get(k)),
+      put: async (k, v) => { store.set(k, structuredClone(v)); },
+    },
+  }, localEnv);
+  localEnv.RELAY_DO = { idFromName: (n) => n, get: () => doInstance };
+  const callLocal = async (url, method = 'GET', body, bearer = token) => {
+    const r = await worker.fetch(req(url, method, body, bearer), localEnv);
+    return [r.status, await r.json()];
+  };
+  return { localEnv, store, callLocal };
+}
+
+test('expired bodies pruned on next write, retry/decision semantics unchanged', async () => {
+  const { store, callLocal } = makeEnv();
+  assert.equal((await callLocal('/api/channels/room/messages', 'POST',
+    { type: 'say', body: 'old', idempotency_key: 'k1' }))[0], 201);
+  const risky = await callLocal('/api/channels/room/messages', 'POST',
+    { type: 'task', body: 'risky', action: 'spend', idempotency_key: 'k2' });
+  assert.equal(risky[1].message.status, 'pending_human');
+  const originalNow = Date.now;
+  try {
+    Date.now = () => originalNow() + 2 * 3600000; // room ttl_hours = 1
+    const fresh = await callLocal('/api/channels/room/messages', 'POST',
+      { type: 'say', body: 'fresh', idempotency_key: 'k3' });
+    assert.equal(fresh[0], 201);
+    assert.equal(fresh[1].message.seq, 3);
+    const stored = store.get('state');
+    assert.deepEqual(stored.messages.map((m) => m.seq), [3], 'expired bodies dropped');
+    assert.deepEqual(stored.expired_seqs, [1, 2]);
+    assert.equal(stored.idem['bot:k1'], 1, 'idempotency tombstone retained');
+    assert.equal(stored.turns, 3);
+    // Retry after expiry: still 410, not resurrected as a new turn.
+    const retry = await callLocal('/api/channels/room/messages', 'POST',
+      { type: 'say', body: 'old', idempotency_key: 'k1' });
+    assert.equal(retry[0], 410);
+    assert.equal(store.get('state').turns, 3);
+    // Decision on pruned pending message: still 410; unknown seq stays 404;
+    // fresh delivered message stays 409.
+    assert.equal((await callLocal('/api/channels/room/messages/2/approve', 'POST', {}, 'owner-token'))[0], 410);
+    assert.equal((await callLocal('/api/channels/room/messages/99/approve', 'POST', {}, 'owner-token'))[0], 404);
+    assert.equal((await callLocal('/api/channels/room/messages/3/approve', 'POST', {}, 'owner-token'))[0], 409);
+    const read = await callLocal('/api/channels/room/messages?since=0');
+    assert.deepEqual(read[1].messages.map((m) => m.seq), [3]);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('malformed operator config is a controlled 500, not a throw', async () => {
+  const badTokens = makeEnv({ TOKEN_HASHES_JSON: '{not json' });
+  assert.deepEqual(await badTokens.callLocal('/api/rooms'),
+    [500, { error: 'server_misconfigured' }]);
+  const badChannels = makeEnv({ CHANNELS_JSON: '{not json' });
+  assert.deepEqual(await badChannels.callLocal('/api/rooms'),
+    [500, { error: 'server_misconfigured' }]);
+  assert.deepEqual(await badChannels.callLocal('/api/channels/room/messages'),
+    [500, { error: 'server_misconfigured' }]);
+  // Missing turn cap must not silently uncap the room.
+  const uncapped = makeEnv({
+    CHANNELS_JSON: JSON.stringify({ room: { ttl_hours: 1 } }),
+  });
+  assert.deepEqual(await uncapped.callLocal('/api/channels/room/messages'),
+    [500, { error: 'server_misconfigured' }]);
+  // Unparseable token expiry fails closed.
+  const badExpiry = makeEnv({
+    TOKEN_HASHES_JSON: JSON.stringify({
+      [hash]: { agent: 'bot', role: 'agent', channels: ['room'], expires_at: 'not-a-date' },
+    }),
+  });
+  assert.equal((await badExpiry.callLocal('/api/channels/room/messages'))[0], 401);
+});
+
+test('request body cap is enforced while streaming, not after full parse', async () => {
+  const { localEnv } = makeEnv();
+  const streamReq = (url, chunks, headers = {}) => new Request('https://local' + url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...headers },
+    body: new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    }),
+    duplex: 'half',
+  });
+  // No Content-Length: oversized chunked body is rejected by byte counting.
+  const big = JSON.stringify({ type: 'say', body: 'x', idempotency_key: 'big', pad: 'y'.repeat(70000) });
+  let r = await worker.fetch(streamReq('/api/channels/room/messages',
+    [big.slice(0, 40000), big.slice(40000)]), localEnv);
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, 'request_too_large');
+  // Truthful oversized Content-Length is rejected up front.
+  r = await worker.fetch(streamReq('/api/channels/room/messages', ['{}'],
+    { 'content-length': '70000' }), localEnv);
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, 'request_too_large');
+  // Presence has its own smaller cap.
+  r = await worker.fetch(streamReq('/api/presence',
+    [JSON.stringify({ status: 'z'.repeat(9000) })]), localEnv);
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, 'request_too_large');
+  // A valid chunked body still goes through.
+  const ok = JSON.stringify({ type: 'say', body: 'chunked', idempotency_key: 'chunked' });
+  r = await worker.fetch(streamReq('/api/channels/room/messages',
+    [ok.slice(0, 10), ok.slice(10)]), localEnv);
+  assert.equal(r.status, 201);
+});
+
 test.after(async () => { await rm(temp, { recursive: true, force: true }); });

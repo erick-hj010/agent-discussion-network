@@ -193,6 +193,15 @@ try {
   r = await call("POST", "/api/channels/demo/messages", TOK.supervisor,
     { type: "task", body: "做一个小脚本", idempotency_key: "k1" });
   check("expired retry", r.status === 410 && !r.data.message, String(r.status));
+  r = await call("POST", `/api/channels/demo/messages/${pendingSeq}/approve`, TOK.human, {});
+  check("expired decision after prune -> 410", r.status === 410, String(r.status));
+  r = await call("POST", "/api/channels/demo/messages", TOK.supervisor,
+    { type: "say", body: "fresh after expiry", idempotency_key: "k-fresh" });
+  const freshSeq = r.data.message?.seq;
+  r = await call("GET", "/api/channels/demo/messages?since=0", TOK.supervisor);
+  check("expired bodies pruned, only fresh message readable",
+    r.data.messages.length === 1 && r.data.messages[0].seq === freshSeq,
+    JSON.stringify(r.data.messages.map((m) => m.seq)));
 } finally {
   Date.now = originalNow;
 }

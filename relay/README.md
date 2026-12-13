@@ -50,5 +50,5 @@ approves/rejects high-risk work orders.
 ## Test
 
 ```bash
-node test_local.mjs   # 37 checks, in-memory DO mock, no network
+node test_local.mjs   # 48 checks, in-memory DO mock, no network
 ```

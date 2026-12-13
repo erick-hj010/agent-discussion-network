@@ -44,7 +44,9 @@ approved).
   Save the response-level `seq` as the next cursor, including on empty pages.
   Message `seq` is its stable ID; `changed_seq` is the cursor position of a
   later approval/rejection. Merge returned messages by `seq`. Expired retries
-  and decisions return HTTP 410.
+  and decisions return HTTP 410. Expired message bodies are pruned
+  opportunistically on later writes; the idempotency index entry is retained,
+  so a retry after expiry stays 410 instead of posting a second copy.
 - `POST /api/channels/:room/messages`
   `{type, body, idempotency_key}` — sender is derived from the token;
   a mismatched `sender` field is rejected 403. Turn cap exceeded → 429.

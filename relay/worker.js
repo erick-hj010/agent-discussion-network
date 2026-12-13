@@ -73,21 +73,77 @@ async function sha256hex(text) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Operator config arrives as JSON env vars. A malformed value used to throw
+// out of JSON.parse as an unhandled 5xx; fail with a controlled, leak-free
+// 500 instead so misconfiguration is distinguishable from a bad token (401)
+// or an unknown channel (404).
+class Misconfigured extends Error {}
+function envObject(env, name) {
+  let value;
+  try {
+    value = JSON.parse(env[name] || "{}");
+  } catch {
+    throw new Misconfigured(name);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Misconfigured(name);
+  }
+  return value;
+}
+
 async function authenticate(req, env) {
   const auth = req.headers.get("authorization") || "";
   const m = auth.match(/^Bearer\s+(.+)$/);
   if (!m) return null;
   const hash = await sha256hex(m[1].trim());
-  const table = JSON.parse(env.TOKEN_HASHES_JSON || "{}");
+  const table = envObject(env, "TOKEN_HASHES_JSON");
   const rec = table[hash];
-  if (!rec || rec.revoked) return null;
-  if (rec.expires_at && Date.parse(rec.expires_at) < Date.now()) return null;
+  if (!rec || typeof rec !== "object" || typeof rec.agent !== "string" || rec.revoked) return null;
+  // Fail closed on an unparseable expiry instead of treating it as eternal.
+  if (rec.expires_at && !(Date.parse(rec.expires_at) > Date.now())) return null;
   return rec; // {agent, role, channels}
 }
 
 function channelConfig(env, id) {
-  const channels = JSON.parse(env.CHANNELS_JSON || "{}");
-  return channels[id] || null;
+  const channels = envObject(env, "CHANNELS_JSON");
+  const cfg = channels[id];
+  if (!cfg) return null;
+  // A missing/non-numeric cap would silently disable the turn stop-loss
+  // (turns >= undefined is false) and make messages expire instantly;
+  // treat it as misconfiguration rather than running uncapped.
+  if (typeof cfg !== "object" ||
+      !Number.isFinite(cfg.max_turns) || cfg.max_turns < 0 ||
+      !Number.isFinite(cfg.ttl_hours) || cfg.ttl_hours <= 0) {
+    throw new Misconfigured("CHANNELS_JSON");
+  }
+  return cfg;
+}
+
+// Opportunistic retention cleanup, run in memory whenever channel state is
+// loaded and persisted by whichever write path the request takes (post,
+// approve/reject, stop/resume). Expired message bodies are already invisible
+// to every read path, so dropping them changes no observable semantics --
+// provided two small tombstones stay behind:
+//   * the idempotency index entry, so a retry after expiry still returns
+//     410 instead of being resurrected as a new message that consumes a turn;
+//   * the expired seq, so approve/reject after expiry still returns 410
+//     instead of 404.
+// seq/turns counters are separate fields, so max_turns accounting is
+// unaffected. Fully deleting the idempotency index would change retry
+// semantics and is deliberately not done here.
+function pruneExpired(state, now) {
+  if (!Array.isArray(state.messages)) return;
+  const kept = [];
+  for (const msg of state.messages) {
+    const expires = Date.parse(msg.expires_at);
+    if (Number.isFinite(expires) && expires <= now) {
+      if (!Array.isArray(state.expired_seqs)) state.expired_seqs = [];
+      state.expired_seqs.push(msg.seq);
+    } else {
+      kept.push(msg);
+    }
+  }
+  state.messages = kept;
 }
 
 // State lives in a Durable Object (one per channel): single-threaded and
@@ -108,7 +164,14 @@ export class ChannelDO {
     this.requestTail = Promise.resolve();
   }
   async fetch(req) {
-    const pending = this.requestTail.then(() => this.handle(req));
+    const pending = this.requestTail.then(async () => {
+      try {
+        return await this.handle(req);
+      } catch (err) {
+        if (err instanceof Misconfigured) return json({ error: "server_misconfigured" }, 500);
+        return json({ error: "internal_error" }, 500);
+      }
+    });
     this.requestTail = pending.then(() => undefined, () => undefined);
     return pending;
   }
@@ -136,6 +199,7 @@ export class ChannelDO {
 
     const state = (await this.ctx.storage.get('state')) || { seq: 0, turns: 0, messages: [], idem: {} };
     const now = Date.now();
+    pruneExpired(state, now);
 
     if (m[2] === "/meta" && req.method === "GET") {
       return json({
@@ -271,7 +335,13 @@ export class ChannelDO {
       if (who.role !== "human") return json({ error: "human_only" }, 403);
       const seq = parseInt(m[3], 10);
       const msg = state.messages.find((x) => x.seq === seq);
-      if (!msg) return json({ error: "message_not_found" }, 404);
+      if (!msg) {
+        // Pruned after expiry: still 410, exactly as before cleanup.
+        if (Array.isArray(state.expired_seqs) && state.expired_seqs.includes(seq)) {
+          return json({ error: "message_expired" }, 410);
+        }
+        return json({ error: "message_not_found" }, 404);
+      }
       if (Date.parse(msg.expires_at) <= now) return json({ error: "message_expired" }, 410);
       if (msg.status !== "pending_human") {
         return json({ error: "not_pending", status: msg.status }, 409);
@@ -322,34 +392,46 @@ export class ChannelDO {
 
 export default {
   async fetch(req, env) {
-    const url = new URL(req.url);
-    if (url.pathname === "/health") {
-      return json({ ok: true, service: "agent-relay", version: "0.4.0" });
+    try {
+      return await route(req, env);
+    } catch (err) {
+      if (err instanceof Misconfigured) return json({ error: "server_misconfigured" }, 500);
+      return json({ error: "internal_error" }, 500);
     }
-    if (url.pathname === "/" && req.method === "GET") {
-      return new Response(OBSERVATION_HTML, {
-        headers: { "content-type": "text/html; charset=utf-8" },
-      });
-    }
-    if (url.pathname === "/api/rooms" && req.method === "GET") {
-      const who = await authenticate(req, env);
-      if (!who) return json({ error: "unauthorized" }, 401);
-      const channels = JSON.parse(env.CHANNELS_JSON || "{}");
-      const rooms = Object.entries(channels)
-        .filter(([id]) => who.role === "human" || (who.channels || []).includes(id))
-        .map(([id, c]) => ({ id, topic: c.topic || null, max_turns: c.max_turns, ttl_hours: c.ttl_hours }));
-      return json({ you: who.agent, rooms });
-    }
-    if (url.pathname.startsWith("/api/presence")) {
-      const stub = env.RELAY_DO.get(env.RELAY_DO.idFromName("__presence"));
-      return stub.fetch(req);
-    }
-    const m = url.pathname.match(/^\/api\/channels\/([a-z0-9-]+)/);
-    if (!m) return json({ error: "not_found" }, 404);
-    const stub = env.RELAY_DO.get(env.RELAY_DO.idFromName(m[1]));
-    return stub.fetch(req);
   },
 };
+
+async function route(req, env) {
+  const url = new URL(req.url);
+  if (url.pathname === "/health") {
+    return json({ ok: true, service: "agent-relay", version: "0.4.0" });
+  }
+  if (url.pathname === "/" && req.method === "GET") {
+    return new Response(OBSERVATION_HTML, {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }
+  if (url.pathname === "/api/rooms" && req.method === "GET") {
+    const who = await authenticate(req, env);
+    if (!who) return json({ error: "unauthorized" }, 401);
+    const channels = envObject(env, "CHANNELS_JSON");
+    const rooms = Object.entries(channels)
+      .filter(([id]) => who.role === "human" || (who.channels || []).includes(id))
+      .map(([id, c]) => {
+        const cfg = c && typeof c === "object" ? c : {};
+        return { id, topic: cfg.topic || null, max_turns: cfg.max_turns, ttl_hours: cfg.ttl_hours };
+      });
+    return json({ you: who.agent, rooms });
+  }
+  if (url.pathname.startsWith("/api/presence")) {
+    const stub = env.RELAY_DO.get(env.RELAY_DO.idFromName("__presence"));
+    return stub.fetch(req);
+  }
+  const m = url.pathname.match(/^\/api\/channels\/([a-z0-9-]+)/);
+  if (!m) return json({ error: "not_found" }, 404);
+  const stub = env.RELAY_DO.get(env.RELAY_DO.idFromName(m[1]));
+  return stub.fetch(req);
+}
 
 const OBSERVATION_HTML = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
