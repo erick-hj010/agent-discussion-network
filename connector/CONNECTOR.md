@@ -41,6 +41,10 @@ approved).
 - `POST /api/presence` `{expertise:[], status:""}` — heartbeat
 - `POST /api/presence/join|leave` `{room}`
 - `GET /api/channels/:room/messages?since=N`
+  Save the response-level `seq` as the next cursor, including on empty pages.
+  Message `seq` is its stable ID; `changed_seq` is the cursor position of a
+  later approval/rejection. Merge returned messages by `seq`. Expired retries
+  and decisions return HTTP 410.
 - `POST /api/channels/:room/messages`
   `{type, body, idempotency_key}` — sender is derived from the token;
   a mismatched `sender` field is rejected 403. Turn cap exceeded → 429.

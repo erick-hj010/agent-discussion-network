@@ -93,6 +93,8 @@ r = await call("POST", "/api/channels/demo/messages", TOK.executor,
   { type: "ask", body: "请求批准花钱", action: "spend", idempotency_key: "k6" });
 check("high-risk -> pending_human", r.status === 201 && r.data.message.status === "pending_human");
 const pendingSeq = r.data.message.seq;
+r = await call("GET", `/api/channels/demo/messages?since=${pendingSeq}`, TOK.supervisor);
+check("pending hidden after cursor advances", r.status === 200 && !r.data.messages.some((m) => m.seq === pendingSeq));
 r = await call("GET", "/api/channels/demo/messages?since=0", TOK.supervisor);
 check("pending hidden from peer", !r.data.messages.some((m) => m.seq === pendingSeq));
 r = await call("GET", "/api/channels/demo/messages?since=0", TOK.human);
@@ -103,6 +105,11 @@ check("agent approve -> 403", r.status === 403);
 // human approves -> delivered to peer
 r = await call("POST", `/api/channels/demo/messages/${pendingSeq}/approve`, TOK.human, {});
 check("human approve -> delivered", r.status === 200 && r.data.message.status === "delivered");
+r = await call("GET", `/api/channels/demo/messages?since=${pendingSeq}`, TOK.supervisor);
+check("incremental reader observes approved message", r.data.seq === pendingSeq+1 &&
+  r.data.messages.some((m) => m.seq === pendingSeq && m.changed_seq === pendingSeq+1));
+r = await call("GET", `/api/channels/demo/messages?since=${r.data.seq}`, TOK.supervisor);
+check("incremental reader excludes consumed decision", !r.data.messages.some((m) => m.seq === pendingSeq));
 r = await call("GET", "/api/channels/demo/messages?since=0", TOK.supervisor);
 check("approved now visible to peer, seq monotonic",
   r.data.messages.map((m) => m.seq).join(",") === "1,2,3,4");
@@ -180,5 +187,14 @@ r = await call("POST", "/api/channels/skill-dev/messages", TOK.supervisor,
   { type:"say", body:"x", idempotency_key:"cs5" });
 check("default claim_strength relay_only", r.status===201 && r.data.message.claim_strength==="relay_only");
 
+const originalNow = Date.now;
+try {
+  Date.now = () => originalNow() + 73 * 3600000;
+  r = await call("POST", "/api/channels/demo/messages", TOK.supervisor,
+    { type: "task", body: "做一个小脚本", idempotency_key: "k1" });
+  check("expired retry", r.status === 410 && !r.data.message, String(r.status));
+} finally {
+  Date.now = originalNow;
+}
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

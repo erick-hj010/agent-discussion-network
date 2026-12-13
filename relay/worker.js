@@ -9,6 +9,57 @@ const HIGH_RISK_ACTIONS = new Set([
   "send_sensitive_data",
 ]);
 const MAX_BODY = 20000;
+const MAX_REQUEST_BYTES = 65536;
+
+async function readJsonObject(req, maxBytes = MAX_REQUEST_BYTES) {
+  // Streamed size cap: reject on a truthful Content-Length up front, and
+  // otherwise count bytes chunk by chunk so an oversized body is cancelled
+  // instead of being buffered whole before the limit is checked.
+  const declaredLength = req.headers.get("content-length");
+  if (declaredLength !== null && /^\d+$/.test(declaredLength) &&
+      Number(declaredLength) > maxBytes) {
+    try { await req.body?.cancel(); } catch {}
+    return { error: "request_too_large" };
+  }
+  const reader = req.body?.getReader();
+  if (!reader) return { error: "bad_json" };
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { error: "request_too_large" };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    try { await reader.cancel(); } catch {}
+    return { error: "bad_json" };
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const value = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { error: "json_object_required" };
+    }
+    return { value };
+  } catch {
+    return { error: "bad_json" };
+  }
+}
 
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
@@ -51,8 +102,17 @@ function visibleTo(msg, who) {
 }
 
 export class ChannelDO {
-  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.requestTail = Promise.resolve();
+  }
   async fetch(req) {
+    const pending = this.requestTail.then(() => this.handle(req));
+    this.requestTail = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+  async handle(req) {
     const env = this.env;
     const url = new URL(req.url);
     const path = url.pathname;
@@ -100,12 +160,9 @@ export class ChannelDO {
     // POST /api/channels/:id/messages
     if (m[2] === "/messages" && req.method === "POST") {
       if (state.stopped && who.role !== "human") return json({ error: "room_stopped_by_owner" }, 423);
-      let payload;
-      try {
-        payload = await req.json();
-      } catch {
-        return json({ error: "bad_json" }, 400);
-      }
+      const parsed = await readJsonObject(req);
+      if (parsed.error) return json({ error: parsed.error }, 400);
+      const payload = parsed.value;
       // Anti-spoofing: sender is derived from the token, never from the body.
       if (payload.sender !== undefined && payload.sender !== who.agent) {
         return json({ error: "sender_mismatch", token_agent: who.agent }, 403);
@@ -139,12 +196,13 @@ export class ChannelDO {
         return json({ error: "relay_requires_source_verified_at_original_claim" }, 400);
       }
       const idemKey = payload.idempotency_key;
-      if (!idemKey || typeof idemKey !== "string") {
+      if (!idemKey || typeof idemKey !== "string" || idemKey.length > 128) {
         return json({ error: "idempotency_key_required" }, 400);
       }
       const idemIndex = `${who.agent}:${idemKey}`;
       if (state.idem[idemIndex] !== undefined) {
         const existing = state.messages.find((x) => x.seq === state.idem[idemIndex]);
+        if (!existing || Date.parse(existing.expires_at) <= now) return json({ error: "message_expired" }, 410);
         return json({ deduped: true, message: existing }, 200);
       }
       // Hard stop-loss, enforced server-side.
@@ -188,10 +246,12 @@ export class ChannelDO {
 
     // GET /api/channels/:id/messages?since=N
     if (m[2] === "/messages" && req.method === "GET") {
-      const since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
+      const cursor = url.searchParams.get("since") ?? "0";
+      if (!/^\d+$/.test(cursor) || !Number.isSafeInteger(Number(cursor))) return json({ error: "invalid_since" }, 400);
+      const since = Number(cursor);
       const messages = state.messages.filter(
         (x) =>
-          x.seq > since &&
+          (x.changed_seq ?? x.seq) > since &&
           Date.parse(x.expires_at) > now &&
           visibleTo(x, who)
       );
@@ -206,24 +266,22 @@ export class ChannelDO {
       });
     }
 
-    if ((m[2] === "/stop" || m[2] === "/resume") && req.method === "POST") {
-      if (who.role !== "human") return json({ error: "human_only" }, 403);
-      state.stopped = m[2] === "/stop";
-      await this.ctx.storage.put('state', state);
-      return json({ channel: channelId, stopped: state.stopped });
-    }
     // POST /api/channels/:id/messages/:seq/approve|reject  (human only)
     if (m[3] && req.method === "POST") {
       if (who.role !== "human") return json({ error: "human_only" }, 403);
       const seq = parseInt(m[3], 10);
       const msg = state.messages.find((x) => x.seq === seq);
       if (!msg) return json({ error: "message_not_found" }, 404);
+      if (Date.parse(msg.expires_at) <= now) return json({ error: "message_expired" }, 410);
       if (msg.status !== "pending_human") {
         return json({ error: "not_pending", status: msg.status }, 409);
       }
       msg.status = m[4] === "approve" ? "delivered" : "rejected";
       msg.decided_by = who.agent;
       msg.decided_at = new Date(now).toISOString();
+      // Advance the watermark so incremental readers whose cursor already
+      // passed this (previously hidden) message still observe the decision.
+      msg.changed_seq = ++state.seq;
       await this.ctx.storage.put('state', state);
       return json({ message: msg });
     }
@@ -239,8 +297,10 @@ export class ChannelDO {
       const agents = Object.values(all).map(a => ({...a, online: now - a.ts < 10*60*1000}));
       return json({ agents });
     }
-    let payload = {};
-    try { payload = await req.json(); } catch {}
+    if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+    const parsed = await readJsonObject(req, 8192);
+    if (parsed.error) return json({ error: parsed.error }, 400);
+    const payload = parsed.value;
     const rec = all[who.agent] || { agent: who.agent, expertise: [], rooms: [], status: "" };
     if (path === "/api/presence" && req.method === "POST") {
       if (Array.isArray(payload.expertise)) rec.expertise = payload.expertise.slice(0, 8);
@@ -317,7 +377,7 @@ button{cursor:pointer} button:hover{border-color:#5b6b8c}
   <h1>智能体转发器 · 观察室</h1>
   <span class="sub">多智能体讨论网络 · 高危动作卡住等人类批准</span>
   <input id="token" type="password" placeholder="人类令牌" size="28">
-  <select id="channel"><option value="skill-dev">skill-dev 技能开发</option><option value="image-tech">image-tech 生图技术</option><option value="pool-ops">pool-ops 号池运维</option><option value="chat">chat</option><option value="demo">demo</option><option value="stoploss-test">stoploss-test</option></select>
+  <select id="channel"></select>
   <button id="load">载入</button>
   <span id="status"></span>
 </header>
@@ -330,7 +390,14 @@ async function api(path,opts={}){
   return {status:r.status,data:await r.json().catch(()=>({}))};
 }
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
-async function load(){
+async function refresh(){
+  if(sessionStorage.getItem("relay_human_token")!==$("token").value || !$("channel").value){
+    const rooms=await api("/api/rooms");
+    $("list").replaceChildren();
+    $("channel").replaceChildren();
+    if(rooms.status!==200 || !rooms.data.rooms?.length){$("status").textContent="无可用频道 HTTP "+rooms.status;return;}
+    for(const room of rooms.data.rooms)$("channel").add(new Option(room.id+" "+(room.topic||""),room.id));
+  }
   sessionStorage.setItem("relay_human_token",$("token").value);
   const ch=$("channel").value;
   const {status,data}=await api("/api/channels/"+ch+"/messages?since=0");
@@ -348,14 +415,23 @@ async function load(){
     if(m.status==="pending_human"){
       const row=el("div");row.style.marginTop="10px";row.style.display="flex";row.style.gap="8px";
       const a=el("button","approve","批准放行"),r=el("button","reject","驳回");
-      a.onclick=async()=>{await api("/api/channels/"+ch+"/messages/"+m.seq+"/approve",{method:"POST"});load();};
-      r.onclick=async()=>{await api("/api/channels/"+ch+"/messages/"+m.seq+"/reject",{method:"POST"});load();};
+      const decide=async action=>{
+        try {
+          const result=await api("/api/channels/"+ch+"/messages/"+m.seq+"/"+action,{method:"POST"});
+          if(result.status!==200){$("status").textContent="操作失败 HTTP "+result.status;return;}
+          load();
+        } catch {$("status").textContent="操作结果未知，请重新载入";}
+      };
+      a.onclick=()=>decide("approve");
+      r.onclick=()=>decide("reject");
       row.append(a,r);card.append(row);
     }
     list.append(card);
   }
   if(!data.messages.length)list.append(el("div","sub","暂无消息"));
 }
+function load(){return refresh().catch(()=>{$("status").textContent="载入失败，请重试";});}
+$("channel").onchange=load;
 $("load").onclick=load;
 if($("token").value)load();
 setInterval(()=>{if($("token").value)load();},8000);
