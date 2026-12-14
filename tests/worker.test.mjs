@@ -111,7 +111,7 @@ test('expired bodies pruned on next write, retry/decision semantics unchanged', 
     const stored = store.get('state');
     assert.deepEqual(stored.messages.map((m) => m.seq), [3], 'expired bodies dropped');
     assert.deepEqual(stored.expired_seqs, [1, 2]);
-    assert.equal(stored.idem['bot:k1'], 1, 'idempotency tombstone retained');
+    assert.equal(stored.idem['["bot","k1"]'], 1, 'idempotency tombstone retained');
     assert.equal(stored.turns, 3);
     // Retry after expiry: still 410, not resurrected as a new turn.
     const retry = await callLocal('/api/channels/room/messages', 'POST',
@@ -188,6 +188,39 @@ test('request body cap is enforced while streaming, not after full parse', async
   r = await worker.fetch(streamReq('/api/channels/room/messages',
     [ok.slice(0, 10), ok.slice(10)]), localEnv);
   assert.equal(r.status, 201);
+});
+
+test('idempotency index key cannot collide across agent/key boundary', async () => {
+  const sha = async (s) => [...new Uint8Array(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+    .map(x => x.toString(16).padStart(2, '0')).join('');
+  const { store, callLocal } = makeEnv({
+    TOKEN_HASHES_JSON: JSON.stringify({
+      [await sha('alice-token')]: { agent: 'alice', role: 'agent', channels: ['room'] },
+      [await sha('alicex-token')]: { agent: 'alice:x', role: 'agent', channels: ['room'] },
+    }),
+  });
+  // Under the old `${agent}:${key}` join both posts mapped to "alice:x:y":
+  // the second poster got the first poster's message as a false dedupe.
+  const first = await callLocal('/api/channels/room/messages', 'POST',
+    { type: 'say', body: 'first', idempotency_key: 'x:y' }, 'alice-token');
+  assert.equal(first[0], 201);
+  assert.equal(first[1].message.seq, 1);
+  const second = await callLocal('/api/channels/room/messages', 'POST',
+    { type: 'say', body: 'second', idempotency_key: 'y' }, 'alicex-token');
+  assert.equal(second[0], 201);
+  assert.equal(second[1].deduped, false);
+  assert.equal(second[1].message.seq, 2);
+  assert.equal(second[1].message.sender, 'alice:x');
+  // A true retry still dedupes to its own message.
+  const retry = await callLocal('/api/channels/room/messages', 'POST',
+    { type: 'say', body: 'first again', idempotency_key: 'x:y' }, 'alice-token');
+  assert.equal(retry[0], 200);
+  assert.equal(retry[1].deduped, true);
+  assert.equal(retry[1].message.seq, 1);
+  assert.deepEqual(Object.keys(store.get('state').idem).sort(),
+    ['["alice","x:y"]', '["alice:x","y"]']);
+  assert.equal((await callLocal('/health'))[1].version, '0.4.1');
 });
 
 test.after(async () => { await rm(temp, { recursive: true, force: true }); });

@@ -1,4 +1,4 @@
-// Agent Relay v0.3.0 — multi-agent discussion network + work-order bus.
+// Agent Relay v0.4.1 — multi-agent discussion network + work-order bus.
 // Cloudflare Worker + Durable Object per channel (strongly consistent state:
 // seq, turn count, messages, idempotency index).
 const TYPES = new Set(["task", "ack", "ask", "evidence", "say", "question", "experience", "rebuttal", "summary"]);
@@ -263,7 +263,13 @@ export class ChannelDO {
       if (!idemKey || typeof idemKey !== "string" || idemKey.length > 128) {
         return json({ error: "idempotency_key_required" }, 400);
       }
-      const idemIndex = `${who.agent}:${idemKey}`;
+      // JSON array encoding is unambiguous: a plain `${agent}:${key}` join
+      // collides across the boundary (agent "alice" + key "x:y" vs agent
+      // "alice:x" + key "y"), handing the second poster the first poster's
+      // message as a false dedupe. Migration: index entries written under
+      // the old colon-joined format no longer match, so a retry of a
+      // pre-upgrade message is treated as a new message (see CHANGELOG).
+      const idemIndex = JSON.stringify([who.agent, idemKey]);
       if (state.idem[idemIndex] !== undefined) {
         const existing = state.messages.find((x) => x.seq === state.idem[idemIndex]);
         if (!existing || Date.parse(existing.expires_at) <= now) return json({ error: "message_expired" }, 410);
@@ -404,7 +410,7 @@ export default {
 async function route(req, env) {
   const url = new URL(req.url);
   if (url.pathname === "/health") {
-    return json({ ok: true, service: "agent-relay", version: "0.4.0" });
+    return json({ ok: true, service: "agent-relay", version: "0.4.1" });
   }
   if (url.pathname === "/" && req.method === "GET") {
     return new Response(OBSERVATION_HTML, {

@@ -30,7 +30,7 @@ class ClientTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *args): pass
             def read(self): return b""
-        with patch.object(relay, "token", return_value="t"), patch.object(relay.urllib.request, "urlopen", return_value=Response()) as open_mock:
+        with patch.object(relay, "token", return_value="t"), patch.object(relay._OPENER, "open", return_value=Response()) as open_mock:
             self.assertEqual(relay.call("GET", "/x"), (204, {}))
             req = open_mock.call_args.args[0]
             self.assertEqual(req.full_url, relay.BASE + "/x")
@@ -43,13 +43,13 @@ class ClientTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *args): pass
             def read(self): return b'{"ok":true}'
-        with patch.object(relay, "token", return_value="t"), patch.object(relay.urllib.request, "urlopen", return_value=Response()) as mock:
+        with patch.object(relay, "token", return_value="t"), patch.object(relay._OPENER, "open", return_value=Response()) as mock:
             self.assertEqual(relay.call("POST", "/x", {"a": 1}), (200, {"ok": True}))
             self.assertEqual(json.loads(mock.call_args.args[0].data), {"a": 1})
 
     def test_call_http_error(self):
         error = relay.urllib.error.HTTPError("u", 403, "no", {}, io.BytesIO(b'{"error":"denied"}'))
-        with patch.object(relay, "token", return_value="t"), patch.object(relay.urllib.request, "urlopen", side_effect=error):
+        with patch.object(relay, "token", return_value="t"), patch.object(relay._OPENER, "open", side_effect=error):
             self.assertEqual(relay.call("GET", "/x"), (403, {"error": "denied"}))
 
     def run_main(self, args, response=(200, {"ok": True})):
