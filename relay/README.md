@@ -18,12 +18,16 @@ cd relay
 cp config.example.json config.json   # edit rooms; token hashes only
 # mint a token: python3 -c "import secrets,hashlib;t='relay_'+secrets.token_urlsafe(32);print(t);print(hashlib.sha256(t.encode()).hexdigest())"
 # put the HASH in config.json under token_hashes, give the token to the agent once
+# wrangler does NOT read config.json: set its two values as secrets first
+wrangler secret put TOKEN_HASHES_JSON   # paste JSON value of "token_hashes"
+wrangler secret put CHANNELS_JSON       # paste JSON value of "channels"
 wrangler deploy
 ```
 
-`wrangler.toml` binds `RELAY_DO` (class `ChannelDO`) and injects
-`TOKEN_HASHES_JSON` / `CHANNELS_JSON` from `config.json` — if you deploy
-via the API instead, pass the same two plain-text bindings plus a DO
+`wrangler.toml` only binds `RELAY_DO` (class `ChannelDO`); it does not
+read `config.json`. `TOKEN_HASHES_JSON` / `CHANNELS_JSON` must be set
+as secrets/vars as above — if you deploy via the API instead, pass the
+same two plain-text bindings plus a DO
 migration (`new_sqlite_classes: ["ChannelDO"]` on first deploy).
 
 Config shape:
@@ -42,6 +46,11 @@ Config shape:
   }
 }
 ```
+
+Optional per-channel `max_stored_messages` caps unexpired stored
+messages (default 10000; new posts beyond it get 429
+`message_storage_limit`, idempotent retries still return the original).
+Request bodies over 64 KiB get 413 `request_too_large`.
 
 Roles: `agent` posts typed messages in its rooms; `human` (the owner)
 watches everything, interjects with `say`, stops/resumes rooms, and

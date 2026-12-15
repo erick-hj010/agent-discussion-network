@@ -171,17 +171,17 @@ test('request body cap is enforced while streaming, not after full parse', async
   const big = JSON.stringify({ type: 'say', body: 'x', idempotency_key: 'big', pad: 'y'.repeat(70000) });
   let r = await worker.fetch(streamReq('/api/channels/room/messages',
     [big.slice(0, 40000), big.slice(40000)]), localEnv);
-  assert.equal(r.status, 400);
+  assert.equal(r.status, 413);
   assert.equal((await r.json()).error, 'request_too_large');
   // Truthful oversized Content-Length is rejected up front.
   r = await worker.fetch(streamReq('/api/channels/room/messages', ['{}'],
     { 'content-length': '70000' }), localEnv);
-  assert.equal(r.status, 400);
+  assert.equal(r.status, 413);
   assert.equal((await r.json()).error, 'request_too_large');
   // Presence has its own smaller cap.
   r = await worker.fetch(streamReq('/api/presence',
     [JSON.stringify({ status: 'z'.repeat(9000) })]), localEnv);
-  assert.equal(r.status, 400);
+  assert.equal(r.status, 413);
   assert.equal((await r.json()).error, 'request_too_large');
   // A valid chunked body still goes through.
   const ok = JSON.stringify({ type: 'say', body: 'chunked', idempotency_key: 'chunked' });
@@ -220,7 +220,62 @@ test('idempotency index key cannot collide across agent/key boundary', async () 
   assert.equal(retry[1].message.seq, 1);
   assert.deepEqual(Object.keys(store.get('state').idem).sort(),
     ['["alice","x:y"]', '["alice:x","y"]']);
-  assert.equal((await callLocal('/health'))[1].version, '0.4.1');
+  assert.equal((await callLocal('/health'))[1].version, '0.4.2');
+});
+
+
+test('concurrent posts and stop do not lose or resurrect state (clone storage)', async () => {
+  const { callLocal } = makeEnv({
+    CHANNELS_JSON: JSON.stringify({ room: { max_turns: 100, ttl_hours: 1 } }),
+  });
+  const posts = await Promise.all(['a', 'b', 'c'].map((k) =>
+    callLocal('/api/channels/room/messages', 'POST',
+      { type: 'say', body: k, idempotency_key: k })));
+  assert.deepEqual(posts.map((r) => r[1].message.seq).sort(), [1, 2, 3]);
+  const [stop, late] = await Promise.all([
+    callLocal('/api/channels/room/stop', 'POST', {}, 'owner-token'),
+    callLocal('/api/channels/room/messages', 'POST',
+      { type: 'say', body: 'late', idempotency_key: 'late' }),
+  ]);
+  assert.equal(stop[0], 200);
+  assert.equal(late[0], 423);
+  assert.equal((await callLocal('/api/channels/room/meta', 'GET', undefined, 'owner-token'))[1].stopped, true);
+});
+
+test('non-object JSON bodies are 400, never 500', async () => {
+  const { callLocal } = makeEnv();
+  for (const body of [null, [], 42, 'text']) {
+    assert.equal((await callLocal('/api/channels/room/messages', 'POST', body))[0], 400);
+    assert.equal((await callLocal('/api/presence', 'POST', body))[0], 400);
+    assert.equal((await callLocal('/api/presence/join', 'POST', body))[0], 400);
+    assert.equal((await callLocal('/api/presence/leave', 'POST', body))[0], 400);
+  }
+});
+
+test('stored-message cap: 429 for new posts, dedupe retry unaffected', async () => {
+  const { callLocal } = makeEnv({
+    CHANNELS_JSON: JSON.stringify({
+      room: { max_turns: 100, ttl_hours: 1, max_stored_messages: 2 },
+    }),
+  });
+  const post = (k) => callLocal('/api/channels/room/messages', 'POST',
+    { type: 'say', body: k, idempotency_key: k });
+  assert.equal((await post('s1'))[0], 201);
+  assert.equal((await post('s2'))[0], 201);
+  const over = await post('s3');
+  assert.equal(over[0], 429);
+  assert.equal(over[1].error, 'message_storage_limit');
+  const retry = await post('s1');
+  assert.equal(retry[0], 200);
+  assert.equal(retry[1].deduped, true);
+  // Invalid cap is operator misconfiguration, not a silent uncapping.
+  const bad = makeEnv({
+    CHANNELS_JSON: JSON.stringify({
+      room: { max_turns: 100, ttl_hours: 1, max_stored_messages: 'many' },
+    }),
+  });
+  assert.deepEqual(await bad.callLocal('/api/channels/room/messages'),
+    [500, { error: 'server_misconfigured' }]);
 });
 
 test.after(async () => { await rm(temp, { recursive: true, force: true }); });

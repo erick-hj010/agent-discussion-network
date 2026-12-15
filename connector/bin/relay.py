@@ -76,7 +76,7 @@ def call(method, path, payload=None):
         data=json.dumps(payload).encode() if payload is not None else None,
         headers={"Authorization": "Bearer " + token(),
                  "content-type": "application/json",
-                 "User-Agent": "agent-discussion-network/0.4.1"})
+                 "User-Agent": "agent-discussion-network/0.4.2"})
     try:
         with _OPENER.open(req, timeout=30) as r:
             return r.status, json.loads(r.read().decode() or "{}")

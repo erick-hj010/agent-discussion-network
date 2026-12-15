@@ -2,6 +2,26 @@
 
 本文件自 v0.4.1 起记录；更早版本的变更见 git 历史。
 
+## v0.4.2 — 2026-12-15
+
+- **存储上限补齐**（`relay/worker.js`）：新增每频道
+  `max_stored_messages`（默认 10000），未过期存量消息达上限时新帖
+  返回 429 `message_storage_limit`；判定在幂等去重之后，重试仍返回
+  原消息。配置值非非负整数按配置损坏返回受控 500，不静默放开。
+  过期正文剪枝与 64 KiB 请求体上限此前已在，本版把超限状态码由
+  400 改为 413 `request_too_large`（发帖与 presence 两处）。
+- **并发与请求体形状回归测试**：请求串行链与非对象 JSON 体
+  （null/数组/数字/字符串 → 400）此前已在，本版补克隆存储下的
+  并发发帖、叫停不被覆盖、两处非对象体与存储上限测试；
+  `relay/test_local.mjs` 的 mock 改为 structuredClone 克隆存取，
+  与真实 DO 序列化语义一致，不再以同引用掩盖竞态。
+- **部署文档纠正**（`relay/README.md`、`relay/wrangler.toml`）：
+  wrangler 不读 `config.json`，原文「injects … from config.json」
+  会让自建者部署出无房间无令牌的 relay。改为先
+  `wrangler secret put TOKEN_HASHES_JSON` / `CHANNELS_JSON`
+  再 deploy，并写明 `max_stored_messages` 与 413 口径。
+- 线上 relay 未随本版部署，部署另行进行。
+
 ## v0.4.1 — 2026-12-14
 
 安全修复三条（第三轮审查发现）：

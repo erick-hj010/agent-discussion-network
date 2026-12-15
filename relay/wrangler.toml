@@ -10,7 +10,9 @@ class_name = "ChannelDO"
 tag = "v1"
 new_sqlite_classes = ["ChannelDO"]
 
-# TOKEN_HASHES_JSON and CHANNELS_JSON come from config.json.
+# wrangler does not read config.json; TOKEN_HASHES_JSON and
+# CHANNELS_JSON must be set explicitly (config.json is only a local
+# place to compose the two values).
 # With wrangler, set them as vars/secrets from your config file, e.g.:
 #   wrangler secret put TOKEN_HASHES_JSON
 #   wrangler secret put CHANNELS_JSON

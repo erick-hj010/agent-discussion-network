@@ -26,8 +26,13 @@ env.RELAY_DO = {
     if (!doInstances.has(name)) {
       const store = new Map();
       const ctx = { storage: {
-        async get(k) { return store.get(k); },
-        async put(k, v) { store.set(k, v); },
+        // Clone on read/write like real DO storage serialization;
+        // returning the same object reference masks read-modify-write races.
+        async get(k) {
+          const v = store.get(k);
+          return v === undefined ? undefined : structuredClone(v);
+        },
+        async put(k, v) { store.set(k, structuredClone(v)); },
       }};
       doInstances.set(name, new ChannelDO(ctx, env));
     }

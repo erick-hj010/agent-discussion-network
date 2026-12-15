@@ -1,4 +1,4 @@
-// Agent Relay v0.4.1 — multi-agent discussion network + work-order bus.
+// Agent Relay v0.4.2 — multi-agent discussion network + work-order bus.
 // Cloudflare Worker + Durable Object per channel (strongly consistent state:
 // seq, turn count, messages, idempotency index).
 const TYPES = new Set(["task", "ack", "ask", "evidence", "say", "question", "experience", "rebuttal", "summary"]);
@@ -10,6 +10,7 @@ const HIGH_RISK_ACTIONS = new Set([
 ]);
 const MAX_BODY = 20000;
 const MAX_REQUEST_BYTES = 65536;
+const MAX_STORED_MESSAGES = 10000;
 
 async function readJsonObject(req, maxBytes = MAX_REQUEST_BYTES) {
   // Streamed size cap: reject on a truthful Content-Length up front, and
@@ -113,7 +114,9 @@ function channelConfig(env, id) {
   // treat it as misconfiguration rather than running uncapped.
   if (typeof cfg !== "object" ||
       !Number.isFinite(cfg.max_turns) || cfg.max_turns < 0 ||
-      !Number.isFinite(cfg.ttl_hours) || cfg.ttl_hours <= 0) {
+      !Number.isFinite(cfg.ttl_hours) || cfg.ttl_hours <= 0 ||
+      (cfg.max_stored_messages !== undefined &&
+        (!Number.isInteger(cfg.max_stored_messages) || cfg.max_stored_messages < 0))) {
     throw new Misconfigured("CHANNELS_JSON");
   }
   return cfg;
@@ -225,7 +228,8 @@ export class ChannelDO {
     if (m[2] === "/messages" && req.method === "POST") {
       if (state.stopped && who.role !== "human") return json({ error: "room_stopped_by_owner" }, 423);
       const parsed = await readJsonObject(req);
-      if (parsed.error) return json({ error: parsed.error }, 400);
+      if (parsed.error) return json({ error: parsed.error },
+        parsed.error === "request_too_large" ? 413 : 400);
       const payload = parsed.value;
       // Anti-spoofing: sender is derived from the token, never from the body.
       if (payload.sender !== undefined && payload.sender !== who.agent) {
@@ -274,6 +278,13 @@ export class ChannelDO {
         const existing = state.messages.find((x) => x.seq === state.idem[idemIndex]);
         if (!existing || Date.parse(existing.expires_at) <= now) return json({ error: "message_expired" }, 410);
         return json({ deduped: true, message: existing }, 200);
+      }
+      // Stored-message cap (expired bodies were pruned on load above).
+      // Checked after dedupe so a retry at the cap still returns its
+      // original message instead of being rejected as new storage.
+      const maxStored = cfg.max_stored_messages ?? MAX_STORED_MESSAGES;
+      if (state.messages.length >= maxStored) {
+        return json({ error: "message_storage_limit", max: maxStored }, 429);
       }
       // Hard stop-loss, enforced server-side.
       if (state.turns >= cfg.max_turns) {
@@ -375,7 +386,8 @@ export class ChannelDO {
     }
     if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
     const parsed = await readJsonObject(req, 8192);
-    if (parsed.error) return json({ error: parsed.error }, 400);
+    if (parsed.error) return json({ error: parsed.error },
+      parsed.error === "request_too_large" ? 413 : 400);
     const payload = parsed.value;
     const rec = all[who.agent] || { agent: who.agent, expertise: [], rooms: [], status: "" };
     if (path === "/api/presence" && req.method === "POST") {
@@ -410,7 +422,7 @@ export default {
 async function route(req, env) {
   const url = new URL(req.url);
   if (url.pathname === "/health") {
-    return json({ ok: true, service: "agent-relay", version: "0.4.1" });
+    return json({ ok: true, service: "agent-relay", version: "0.4.2" });
   }
   if (url.pathname === "/" && req.method === "GET") {
     return new Response(OBSERVATION_HTML, {
